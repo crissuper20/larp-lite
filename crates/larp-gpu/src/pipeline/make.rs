@@ -1053,7 +1053,20 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// with fading draws but never use the mask. A first request for a new
 /// variant is handled by [`ready`], including its usual cache lookup.
 fn listed() {
-    HOLD.store(true, Ordering::Relaxed);
+    // `LARP_PIPELINE_NO_HOLD` (set, not 0): the title gets its input at
+    // once and the listed pipelines are made behind it (a host that makes
+    // them slowly, its draws dropped until theirs are there).
+    let no_hold = std::env::var_os("LARP_PIPELINE_NO_HOLD").is_some_and(|v| v != "0");
+    HOLD.store(!no_hold, Ordering::Relaxed);
+    // `LARP_PIPELINE_NO_LISTED` (set, not 0): the earlier runs' pipelines are not queued; each
+    // is made when the title first asks for it (a slow host would otherwise make the ones the
+    // title asks for now behind every listed one).
+    if std::env::var_os("LARP_PIPELINE_NO_LISTED").is_some_and(|v| v != "0") {
+        tracing::info!("pipelines: those of the title's creations in earlier runs are not queued (LARP_PIPELINE_NO_LISTED)");
+        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        progress();
+        return;
+    }
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         let list = super::created::list();
@@ -1675,16 +1688,29 @@ fn say_drained() {
 /// on AMD GPUs unless `LARP_AMD_GLASS_PREPASS=1`.
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
 
-/// Shader hashes whose pipelines are skipped via `LARP_LEAVE_OUT=<hash>[,...]`.
+/// Shader hashes whose pipelines are skipped via `LARP_LEAVE_OUT=<hash>[,...]`,
+/// and those of the file `LARP_LEAVE_OUT_FILE` names (hashes separated by
+/// commas or white space: a list too long for one environment variable).
 fn leave_out() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     HASHES.get_or_init(|| {
-        std::env::var("LARP_LEAVE_OUT")
-            .unwrap_or_default()
-            .split(',')
+        let mut text = std::env::var("LARP_LEAVE_OUT").unwrap_or_default();
+        if let Some(path) = std::env::var_os("LARP_LEAVE_OUT_FILE") {
+            match std::fs::read_to_string(&path) {
+                Ok(more) => {
+                    text.push(',');
+                    text.push_str(&more);
+                }
+                Err(e) => tracing::warn!(?path, %e, "LARP_LEAVE_OUT_FILE: not read"),
+            }
+        }
+        let hashes: Vec<String> = text
+            .split(|c: char| c == ',' || c.is_whitespace())
             .map(|h| h.trim().to_ascii_lowercase())
             .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-            .collect()
+            .collect();
+        tracing::info!(count = hashes.len(), "pipelines: shaders left out (LARP_LEAVE_OUT, LARP_LEAVE_OUT_FILE)");
+        hashes
     })
 }
 

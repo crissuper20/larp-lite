@@ -538,6 +538,30 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// A mesh pipeline on a host without mesh shaders (`crate::meshemu`): its mesh program as
+    /// a compute pipeline, which a draw runs before this one (our vertex shader and the
+    /// title's pixel shader) draws what it stored.
+    pub(crate) mesh_emu: Option<Box<MeshEmu>>,
+}
+
+/// What a mesh draw runs first on a host without mesh shaders (`crate::meshemu`).
+pub(crate) struct MeshEmu {
+    /// The mesh program translated as compute, as a compute pipeline.
+    pub(crate) cs: HostPipeline,
+    pub(crate) layout: larp_shader::emit::MeshLayout,
+}
+
+/// `LARP_MAX_WAVE32_DXIL` / `LARP_MAX_WAVE16_DXIL`: the most bytes of DXIL a compute program
+/// that needs waves of 32 / 16 may have (larger ones are left out); unset, no limit.
+fn max_wave_dxil(lanes: u32) -> Option<usize> {
+    static LIMITS: std::sync::OnceLock<[Option<usize>; 2]> = std::sync::OnceLock::new();
+    let read = |name: &str| std::env::var(name).ok()?.trim().parse().ok();
+    let l = LIMITS.get_or_init(|| [read("LARP_MAX_WAVE32_DXIL"), read("LARP_MAX_WAVE16_DXIL")]);
+    match lanes {
+        32 => l[0],
+        16 => l[1],
+        _ => None,
+    }
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -556,13 +580,19 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+        Self::build(shaders, g, quad, false)
+    }
+
+    /// [`HostPipeline::new`]; with `mesh_as_compute`, the compute pipeline of one mesh shader
+    /// translated as compute (`crate::meshemu`).
+    fn build(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool, mesh_as_compute: bool) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
         super::blobs::label(format!("{shaders:?}"));
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
-            [cs] if cs.stage == "compute" => Some(cs),
+            [cs] if cs.stage == "compute" || (mesh_as_compute && cs.stage == "mesh") => Some(cs),
             _ => None,
         };
         if compute.is_none()
@@ -585,27 +615,62 @@ impl HostPipeline {
             _ => None,
         };
         // Each stage, and whether it runs its program's quad mask variant.
+        // A mesh pipeline on a host without mesh shaders: its mesh program, translated as
+        // compute (`LARP_MESH_COMPUTE`), is a compute pipeline of its own, and this one draws
+        // what it stored with our vertex shader (`crate::meshemu`).
+        let emulated = compute.is_none() && mesh.is_some() && !host()?.mesh_shaders();
+        let mut mesh_emu = None;
+        if emulated {
+            let ms = mesh?;
+            let layout = ms.translated().and_then(|t| larp_shader::emit::mesh_layout(&t.host.dxil));
+            let Some(layout) = layout else {
+                return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
+            };
+            if quad_stage.is_some() {
+                return refuse(
+                    "a quad mask variant of a mesh pipeline without a pixel stage, on a host without mesh shaders",
+                    shaders,
+                );
+            }
+            let cs = Self::build(std::slice::from_ref(ms), None, false, true)?;
+            mesh_emu = Some(Box::new(MeshEmu { cs, layout }));
+        }
         let stages = if let Some(cs) = compute {
             vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
         } else {
             let first = match (mesh, find("vertex")) {
-                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, false),
-                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false),
+                (Some(_), _) if emulated => None,
+                (Some(ms), _) => Some((ms, D3D12_SHADER_VISIBILITY_MESH, false)),
+                (None, Some(vs)) => Some((vs, D3D12_SHADER_VISIBILITY_VERTEX, false)),
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
             };
-            let mut stages = vec![first];
+            let mut stages: Vec<_> = first.into_iter().collect();
             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, quad)));
             stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
-            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
-        }
         fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
             if quad { s.quad_translated() } else { s.translated() }
         }
         for &(s, _, quad) in &stages {
             translation(s, quad)?;
+        }
+        // A host compiler that runs out of memory or time on the largest programs needing waves
+        // of 32 or 16 (Mesa ANV's register allocation on Intel Xe-LP: 12 GB and more for one of
+        // 32 lanes, a minute and 2 GB for one of 16): those over `LARP_MAX_WAVE32_DXIL` /
+        // `LARP_MAX_WAVE16_DXIL` bytes of DXIL are left out. Each large one is said with its size,
+        // to set the limits by.
+        if let Some(cs) = compute
+            && let Some(t) = translation(cs, false)
+            && let Some(lanes @ (16 | 32)) = larp_shader::emit::required_wave_size(&t.host.dxil)
+            && t.host.dxil.len() >= 64 << 10
+        {
+            let bytes = t.host.dxil.len();
+            if max_wave_dxil(lanes).is_some_and(|limit| bytes > limit) {
+                tracing::warn!(shader = %cs.hash, bytes, lanes, "host pipeline: left out, a compute program over LARP_MAX_WAVE{lanes}_DXIL");
+                return None;
+            }
+            tracing::info!(shader = %cs.hash, bytes, lanes, "host pipeline: a large compute program of a fixed wave size");
         }
         let host = host()?;
 
@@ -803,6 +868,7 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                mesh_emu: None,
             });
         }
         let Some(g) = g else {
@@ -827,6 +893,84 @@ impl HostPipeline {
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
+        if let Some(emu) = mesh_emu {
+            // Our vertex shader, in the pixel shader's registers, and the title's pixel shader
+            // (the only stage with bindings): triangle lists, no input layout.
+            let ms = mesh?;
+            let ps = stages.first().and_then(|&(s, _, quad)| translation(s, quad)).map(|t| &t.host.dxil[..]);
+            let vs = match larp_shader::emit::mesh_vs(&ms.translated()?.host.dxil, ps) {
+                Ok(vs) => vs,
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "host mesh pipeline: no vertex shader for its mesh program as compute");
+                    return None;
+                }
+            };
+            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                // SAFETY: a borrowed pointer the description never releases.
+                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                VS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: vs.as_ptr().cast(),
+                    BytecodeLength: vs.len(),
+                },
+                PS: code(0),
+                BlendState: host_blend(&g.blend, &g.targets),
+                SampleMask: sample_mask,
+                RasterizerState: g.rasterizer,
+                DepthStencilState: g.depth,
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: g.targets.NumRenderTargets,
+                RTVFormats: g.targets.RTFormats,
+                DSVFormat: g.depth_format,
+                SampleDesc: g.samples,
+                ..Default::default()
+            };
+            let name = super::blobs::name("mesh as compute triangles", &root_blob, &[&vs[..], &code_bytes(&code(0))], &state);
+            // Before the host compiles it: a crash in the driver's compiler
+            // leaves this line without the "made" line after it.
+            tracing::trace!(?shaders, "host pipeline: creating");
+            let made = if depth_bounds {
+                graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
+            } else {
+                super::blobs::pipeline(
+                    &name,
+                    "graphics",
+                    // SAFETY: the description points at live data; the cached
+                    // blob outlives the call.
+                    |cached| unsafe {
+                        host.device.CreateGraphicsPipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                    },
+                )
+            };
+            let pso = match made {
+                Ok(pso) => pso,
+                // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
+                Err(_) if super::blobs::passed_over() => return None,
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "host mesh pipeline (a dispatch and a draw): refused");
+                    host.log_messages();
+                    return None;
+                }
+            };
+            tracing::trace!(?shaders, "host mesh pipeline (a dispatch and a draw): made");
+            crate::host::name(&pso, || format!("{shaders:?}"));
+            return Some(HostPipeline {
+                compute: false,
+                mesh: true,
+                pso,
+                root,
+                stages: bound,
+                name: format!("{shaders:?}"),
+                slots: 0,
+                inputs: Vec::new(),
+                rects: false,
+                state: String::new(),
+                samples: g.samples.Count.max(1),
+                sample_mask: g.sample_mask,
+                quad_stage: false,
+                card_name: std::sync::OnceLock::new(),
+                mesh_emu: Some(emu),
+            });
+        }
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name(
@@ -865,6 +1009,7 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                mesh_emu: None,
             });
         }
 
@@ -993,6 +1138,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            mesh_emu: None,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

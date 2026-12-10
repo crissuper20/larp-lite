@@ -2271,6 +2271,9 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    /// Its slot of the card's place in it (`crate::progress`).
+    #[cfg(feature = "diagnostics")]
+    progress: std::sync::atomic::AtomicU32,
     /// What `crate::barriers` keeps of the list's draws and barrier calls
     /// (`crate::barriers::Marks`).
     #[cfg(feature = "diagnostics")]
@@ -6543,6 +6546,8 @@ impl Host {
                 notes: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
+                #[cfg(feature = "diagnostics")]
+                progress: std::sync::atomic::AtomicU32::new(crate::progress::NONE),
                 #[cfg(feature = "diagnostics")]
                 barrier_marks: Mutex::default(),
             })
@@ -10858,6 +10863,14 @@ impl HostList {
                 // SAFETY: an open list and our query heap.
                 unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
             }
+            let slot = if at == 0 {
+                crate::progress::take(&self.progress)
+            } else {
+                Some(self.progress.load(std::sync::atomic::Ordering::Relaxed))
+            };
+            if let Some(slot) = slot.filter(|&s| s != crate::progress::NONE) {
+                crate::progress::mark(&self.list, slot, at);
+            }
             let what = what();
             crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
             self.marker(what, range);
@@ -12371,6 +12384,20 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
             let count = format!("{} commands noted, ", notes.len());
             #[cfg(not(feature = "diagnostics"))]
             let count = "";
+            #[cfg(feature = "diagnostics")]
+            if let Some((reached, done)) = crate::progress::read(list.progress.load(std::sync::atomic::Ordering::Relaxed)) {
+                let text = |i: u32| notes.get(i as usize).map_or(String::from("-"), |n| n.0.chars().take(600).collect());
+                let none = |i: u32| if i == crate::progress::NONE { String::from("none") } else { i.to_string() };
+                say!(
+                    "{what}, submission {}, list {n}: card progress: reached command {} of {}, all work before command {} done; reached: {} || after done: {}",
+                    f.number,
+                    none(reached),
+                    notes.len(),
+                    none(done),
+                    if reached == crate::progress::NONE { String::from("-") } else { text(reached) },
+                    if done == crate::progress::NONE { String::from("-") } else { text(done) }
+                );
+            }
             say!(
                 "{what}, submission {} ({} queue, fence {}), list {n} ({} of {} as they run): {count}pipelines {pipelines:?}",
                 f.number,

@@ -669,6 +669,13 @@ pub(crate) fn note_drop(this: This) {
             })
     };
     if let Some(why) = why {
+        // (each distinct reason once in the log, up to 400)
+        static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = seen.get_or_insert_with(Default::default);
+        if seen.len() < 400 && seen.insert(why.clone()) {
+            tracing::info!(why = %why, "pipeline: a draw or dispatch dropped (first of this reason)");
+        }
         note_why_of(this, why);
     }
 }

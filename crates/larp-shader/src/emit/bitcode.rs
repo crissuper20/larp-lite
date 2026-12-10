@@ -8,7 +8,12 @@
 use std::collections::HashMap;
 
 pub mod opt;
+mod local16;
+mod meshemu;
 mod pairs;
+
+pub(crate) use local16::Local16;
+pub(crate) use meshemu::MeshRecord;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -37,6 +42,7 @@ pub(crate) enum V {
 }
 
 /// A global variable declaration (thread-group shared memory).
+#[derive(Clone)]
 struct Global {
     name: String,
     ty: Ty,
@@ -186,6 +192,7 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
+#[derive(Clone)]
 struct Func {
     name: String,
     ty: Ty,
@@ -197,13 +204,14 @@ struct Func {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Md(u32);
 
+#[derive(Clone)]
 enum MdDef {
     Str(String),
     Value(Ty, V),
     Node(Vec<Option<Md>>),
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
     type_ids: HashMap<TypeDef, u32>,
@@ -470,6 +478,116 @@ impl Module {
         let pair = self.ty(TypeDef::Struct(None, vec![i32t, i1]));
         let r = self.push(block, pair, Op::CmpXchg(ptr, expected, new));
         self.extract(block, r, 0)
+    }
+
+    /// `LARP_BARRIER_BALANCE`: in a loop-free function, every way from the entry to a return
+    /// passes the same number of barriers. A thread that skips a barrier and then ends (fine on
+    /// a console, whose barrier counts only the waves that have not ended) arrives at as many
+    /// added barriers on its way instead; hosts whose barrier counts every thread of the
+    /// group (Intel) would otherwise hang the threads that wait. Returns the barriers added.
+    pub fn balance_barriers(&mut self) -> usize {
+        let n = self.blocks.len();
+        let is_bar = |m: &Module, i: u32| {
+            matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.barrier")
+        };
+        let cnt: Vec<u32> =
+            (0..n).map(|b| self.blocks[b].body.iter().filter(|&&i| is_bar(self, i)).count() as u32).collect();
+        let Some(proto) = (0..n).flat_map(|b| self.blocks[b].body.iter().copied()).find(|&i| is_bar(self, i))
+        else {
+            return 0;
+        };
+        let succ = |t: Option<Term>| match t {
+            Some(Term::Br(a)) => vec![a],
+            Some(Term::CondBr(_, a, b)) => vec![a, b],
+            _ => vec![],
+        };
+        // post-order from the entry; a cycle leaves the function as it is
+        let mut state = vec![0u8; n];
+        let mut post = Vec::with_capacity(n);
+        let mut stack = vec![(0usize, 0usize)];
+        state[0] = 1;
+        while let Some(&mut (x, ref mut k)) = stack.last_mut() {
+            let ss = succ(self.blocks[x].term);
+            if *k < ss.len() {
+                let s = ss[*k];
+                *k += 1;
+                match state[s] {
+                    0 => {
+                        state[s] = 1;
+                        stack.push((s, 0));
+                    }
+                    1 => return 0,
+                    _ => {}
+                }
+            } else {
+                state[x] = 2;
+                post.push(x);
+                stack.pop();
+            }
+        }
+        let mut most = vec![0u32; n];
+        let mut edges = Vec::new();
+        for &x in &post {
+            let ss = succ(self.blocks[x].term);
+            let mx = ss.iter().map(|&s| most[s]).max().unwrap_or(0);
+            for (k, &s) in ss.iter().enumerate() {
+                if most[s] < mx {
+                    edges.push((x, k, s, mx - most[s]));
+                }
+            }
+            most[x] = cnt[x] + mx;
+        }
+        let mut added = 0;
+        // An atomic add of 0 to a word of its own between the barriers: the host compiler joins
+        // two control barriers with nothing between them into one (Mesa's
+        // `nir_opt_combine_barriers`), which would take the added ones away again.
+        let pad = if edges.is_empty() {
+            None
+        } else {
+            let i32t = self.int(32);
+            let arr = self.array(1, i32t);
+            Some(self.global("larp_barrier_pad", arr, 3))
+        };
+        for (x, k, s, d) in edges {
+            if let Some(Term::CondBr(_, a, b)) = self.blocks[x].term
+                && a == b
+            {
+                continue;
+            }
+            let nb = self.new_block();
+            let zero = self.i32(0);
+            let mut gap = |m: &mut Module| {
+                if let Some(g) = pad {
+                    let at = m.element(nb, g, zero);
+                    m.atomic(nb, Rmw::Add, at, zero);
+                }
+            };
+            for _ in 0..d {
+                gap(self);
+                let inst = self.insts[proto as usize].clone();
+                let i = self.insts.len() as u32;
+                self.insts.push(inst);
+                self.blocks[nb].body.push(i);
+            }
+            gap(self);
+            added += d as usize;
+            self.blocks[nb].term = Some(Term::Br(s));
+            self.blocks[x].term = match self.blocks[x].term {
+                Some(Term::Br(_)) => Some(Term::Br(nb)),
+                Some(Term::CondBr(c, a, b)) => Some(if k == 0 { Term::CondBr(c, nb, b) } else { Term::CondBr(c, a, nb) }),
+                t => t,
+            };
+            for &ph in &self.blocks[s].phis.clone() {
+                if let Op::Phi(inc) = &mut self.insts[ph as usize].op {
+                    for e in inc.iter_mut() {
+                        if e.1 == x {
+                            e.1 = nb;
+                        }
+                    }
+                }
+            }
+        }
+        added
     }
 
     pub fn set_phi(&mut self, phi: V, incoming: Vec<(V, usize)>) {

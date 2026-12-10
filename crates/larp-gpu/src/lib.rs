@@ -21,6 +21,8 @@ pub mod framewaits;
 mod aftermath;
 mod allocators;
 mod askwhy;
+#[cfg(feature = "diagnostics")]
+mod progress;
 mod texheap;
 mod barriers;
 mod byteviews;
@@ -87,6 +89,7 @@ mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
+mod meshemu;
 pub mod object;
 pub mod overlay;
 mod output_mode;

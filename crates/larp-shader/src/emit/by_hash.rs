@@ -343,6 +343,26 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// [`no_barriers`]: the program's `s_barrier`s are left out.
+    pub no_barriers: bool,
+}
+
+/// Programs named by `LARP_NO_BARRIER=<hash>[,...]` (16 hex digits each):
+/// their `s_barrier`s are left out. A console wave that has ended is not
+/// waited for at a barrier; a host thread whose lanes have all left the
+/// program may be (Intel's hangs the group), so a program that ends some
+/// lanes before its barrier can hang the card. Without the barrier it ends,
+/// its LDS accesses no longer ordered between its waves.
+fn no_barriers(h: u64) -> bool {
+    static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        std::env::var("LARP_NO_BARRIER")
+            .unwrap_or_default()
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter_map(|t| u64::from_str_radix(t.trim(), 16).ok())
+            .collect()
+    })
+    .contains(&h)
 }
 
 /// The lowering details of the program in `c`.
@@ -360,6 +380,7 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        no_barriers: no_barriers(h),
     }
 }
 
@@ -375,6 +396,7 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            no_barriers: false,
         }) };
 }
 
@@ -413,6 +435,73 @@ pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
 /// Whether the program in `c` is one of [`STRIPPED_GONE`].
 pub(super) fn stripped_gone(c: &Container) -> bool {
     stripped_gone_of(hash(c))
+}
+
+/// Programs named by `LARP_KEEP_LANES=<hash>[,...]`: made without their
+/// early-outs (`ir::without_early_outs`) first, whatever their wave.
+pub(super) fn keep_lanes(c: &Container) -> bool {
+    keep_lanes_of(hash(c))
+}
+
+/// Programs named by `LARP_LOCAL_WAVES=<hash>[,...]`: each host wave as a
+/// wave of its own first (`lower::with_local_waves`).
+pub(super) fn local_waves_forced(c: &Container) -> bool {
+    local_waves_forced_of(hash(c))
+}
+
+fn local_waves_forced_of(h: u64) -> bool {
+    // (`LARP_LOCAL_WAVES=all`: every program; the form falls back where it does not translate)
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ALL.get_or_init(|| std::env::var("LARP_LOCAL_WAVES").is_ok_and(|v| v.split(',').any(|t| t.trim() == "all"))) {
+        return true;
+    }
+    static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        std::env::var("LARP_LOCAL_WAVES")
+            .unwrap_or_default()
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter_map(|t| u64::from_str_radix(t.trim(), 16).ok())
+            .collect()
+    })
+    .contains(&h)
+}
+
+/// `LARP_TIGHT_LOOPS=<hash>[,...]` (with `LARP_TIGHT_LOOP_LIMIT`, default
+/// 16): the loop limit of the program being emitted, if it is named.
+pub(super) fn tight_loops() -> Option<u32> {
+    tight_loops_of(current_hash())
+}
+
+fn tight_loops_of(h: u64) -> Option<u32> {
+    static LIST: std::sync::OnceLock<(Vec<u64>, u32)> = std::sync::OnceLock::new();
+    let (list, limit) = LIST.get_or_init(|| {
+        let list = std::env::var("LARP_TIGHT_LOOPS")
+            .unwrap_or_default()
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter_map(|t| u64::from_str_radix(t.trim(), 16).ok())
+            .collect();
+        let limit = std::env::var("LARP_TIGHT_LOOP_LIMIT").ok().and_then(|v| v.trim().parse().ok()).filter(|&v| v > 0).unwrap_or(16);
+        (list, limit)
+    });
+    list.contains(&h).then_some(*limit)
+}
+
+/// `LARP_KEEP_LANES=barriers`: every compute program with a barrier.
+pub(super) fn keep_lanes_all() -> bool {
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALL.get_or_init(|| std::env::var("LARP_KEEP_LANES").is_ok_and(|v| v.split(',').any(|t| t.trim() == "barriers")))
+}
+
+fn keep_lanes_of(h: u64) -> bool {
+    static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        std::env::var("LARP_KEEP_LANES")
+            .unwrap_or_default()
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter_map(|t| u64::from_str_radix(t.trim(), 16).ok())
+            .collect()
+    })
+    .contains(&h)
 }
 
 fn stripped_gone_of(h: u64) -> bool {
@@ -496,7 +585,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // the lowering lists
     let l = lowering_of(h);
     if l != Lowering::default() {
-        let Lowering { alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds } =
+        let Lowering { alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, no_barriers } =
             l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -511,6 +600,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         f.bool(ordered_views);
         f.bool(exchanged_adds);
+        if no_barriers {
+            f.u64(7);
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -519,6 +611,19 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     if stripped_gone_of(h) {
         f.u64(6);
+        any = true;
+    }
+    if keep_lanes_of(h) || keep_lanes_all() {
+        f.u64(8);
+        any = true;
+    }
+    if local_waves_forced_of(h) {
+        f.u64(9);
+        any = true;
+    }
+    if let Some(limit) = tight_loops_of(h) {
+        f.u64(10);
+        f.u32(limit);
         any = true;
     }
     // (tag 7)

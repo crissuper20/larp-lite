@@ -309,6 +309,9 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// Container parts of ours after the standard ones (a mesh program run as compute keeps
+    /// its outputs' layout there: `meshemu`).
+    pub extra_parts: Vec<([u8; 4], Vec<u8>)>,
 }
 
 impl Shader {
@@ -395,6 +398,7 @@ impl Shader {
             lds: None,
             main,
             entry,
+            extra_parts: Vec::new(),
         }
     }
 
@@ -421,6 +425,36 @@ impl Shader {
         self.wave_size = Some(32);
         self.flags |= flags::WAVE_OPS;
         Ok(())
+    }
+
+    /// A compute shader of whole 32-lane console waves without group memory, rewritten for host
+    /// waves of 16 that each run their half of a console wave on their own ([`super::bitcode`]'s
+    /// local half-waves): it then requires waves of 16, with the same threads. `exact_only`:
+    /// only where the rewrite finds no approximate operation. On `Err` the shader is as it was.
+    pub fn local16(&mut self, exact_only: bool) -> Result<super::bitcode::Local16, &'static str> {
+        let threads = self.threads.map(|t| t.iter().product::<u32>());
+        match (threads, self.wave_size, self.mesh) {
+            (Some(g), Some(32), None) if g % 32 == 0 && self.lds_dwords == 0 && self.lds.is_none() => {}
+            _ => return Err("local half-waves: not a compute program of whole 32-lane waves without group memory"),
+        }
+        let kept = self.m.clone();
+        let done = self.m.local16().and_then(|c| {
+            if exact_only && !c.exact() {
+                Err("local half-waves: approximate operations (LARP_LOCAL16=exact)")
+            } else {
+                Ok(c)
+            }
+        });
+        match done {
+            Ok(c) => {
+                self.wave_size = Some(16);
+                Ok(c)
+            }
+            Err(why) => {
+                self.m = kept;
+                Err(why)
+            }
+        }
     }
 
     /// The thread-group shared memory: `[lds_dwords x i32]` in address
@@ -1090,6 +1124,9 @@ impl Shader {
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
+        if kind == 5 && std::env::var_os("LARP_BARRIER_BALANCE").is_some() {
+            self.m.balance_barriers();
+        }
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
@@ -1165,6 +1202,7 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
+        parts.extend(self.extra_parts.iter().map(|(fourcc, data)| (fourcc, &data[..])));
         container::build(&parts)
     }
 

@@ -110,6 +110,7 @@ mod counted;
 pub mod host;
 mod lower;
 mod made;
+mod meshemu;
 mod own_bits;
 mod rect;
 mod sampler;
@@ -124,6 +125,9 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{host_uses_wave32, set_host_max_wave};
+pub use meshemu::{
+    MESH_SCRATCH_BYTES, MeshLayout, mesh_compute_enabled, mesh_layout, mesh_scratch_slot, mesh_vs, required_wave_size,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
@@ -558,6 +562,73 @@ fn emit_forms(
         let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
         if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
             return local.map(|(shader, _)| shader);
+        }
+    }
+    // A wave64 compute program named by `LARP_LOCAL_WAVES`
+    // ([`by_hash::local_waves_forced`]): each host wave as a wave of its own
+    // first (approximate where its wave-wide values are not the allocation
+    // idiom), so the two host waves never wait for each other at an exchange.
+    if native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() && by_hash::local_waves_forced(c) {
+        let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+        if let Ok((shader, wave)) = local {
+            if wave != Some(64) {
+                return Ok(shader);
+            }
+        }
+    }
+    // A compute program named by `LARP_KEEP_LANES` ([`by_hash::keep_lanes`]):
+    // without its early-outs first, so every host thread reaches its
+    // barriers (one whose lanes have all left is waited for on some hosts).
+    let has_barrier = || p.blocks.iter().any(|b| b.insts.iter().any(|i| i.name() == "s_barrier"));
+    if native.stage == HwStage::Cs && (by_hash::keep_lanes(c) || by_hash::keep_lanes_all() && has_barrier()) {
+        let report = std::env::var_os("LARP_KEEP_LANES_REPORT").is_some();
+        if std::env::var("LARP_DUMP_IR").is_ok_and(|v| v == format!("{:016x}", by_hash::hash(c))) {
+            for (i, b) in p.blocks.iter().enumerate() {
+                let names: Vec<String> = b.insts.iter().map(|x| {
+                    let w: Vec<String> = x.writes.iter().map(|w| format!("{:?}", w.0)).collect();
+                    let r: Vec<String> = x.reads.iter().map(|r| format!("{:?}", r.0)).collect();
+                    format!("{} [{}<-{}]", x.name(), w.join(","), r.join(","))
+                }).collect();
+                eprintln!("ir b{i} @{:#x} preds {:?} exit {:?}: {}", b.offset, b.preds, b.exit, names.join("; "));
+            }
+        }
+        let deep = ir::without_skips(p, true);
+        let both = deep.as_ref().and_then(ir::without_early_outs);
+        let forms = [both, deep, ir::without_skips(p, false), ir::without_early_outs(p)];
+        if std::env::var("LARP_DUMP_IR").is_ok_and(|v| v == format!("{:016x}", by_hash::hash(c))) {
+            for (k, f) in forms.iter().enumerate() {
+                if let Some(f) = f {
+                    let exits: Vec<String> = f.blocks.iter().map(|b| format!("{:?}", b.exit)).collect();
+                    eprintln!("ir form {k}: same={} exits {}", f == p, exits.join(" | "));
+                }
+            }
+        }
+        if report {
+            eprintln!("keep lanes {:016x}: forms both={} deep={} plain={} early_outs={}", by_hash::hash(c), forms[0].is_some(), forms[1].is_some(), forms[2].is_some(), forms[3].is_some());
+        }
+        for (k, stripped) in forms.into_iter().enumerate().filter_map(|(k, f)| f.map(|f| (k, f))) {
+            let made = structure::structure(&stripped).ok().and_then(|st| {
+                let io = io::raise(&stripped, native).ok()?;
+                let res = resource::track(&stripped, &native.layout, native.stage, Some(&st)).ok()?;
+                Some((st, io, res))
+            });
+            if let Some((st2, io2, res2)) = made {
+                if let Ok((shader, wave)) = emit_program(c, native, &stripped, &st2, &io2, &res2) {
+                    if wave != Some(64) || !host_uses_wave32() {
+                        if report {
+                            eprintln!("keep lanes {:016x}: using form {k}", by_hash::hash(c));
+                        }
+                        return Ok(shader);
+                    }
+                    if report {
+                        eprintln!("keep lanes {:016x}: form {k} still needs wave64", by_hash::hash(c));
+                    }
+                } else if report {
+                    eprintln!("keep lanes {:016x}: form {k} does not emit", by_hash::hash(c));
+                }
+            } else if report {
+                eprintln!("keep lanes {:016x}: form {k} does not restructure", by_hash::hash(c));
+            }
         }
     }
     let original = emit_program(c, native, p, st, io, res);

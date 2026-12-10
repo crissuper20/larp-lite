@@ -444,7 +444,7 @@ impl Module {
     }
 
     /// The declaration of `dx.op.<name>` returning `ret` for `params` after the code.
-    fn dx_func(&mut self, name: &str, attr: Attr, ret: Ty, params: &[Ty]) -> u32 {
+    pub(super) fn dx_func(&mut self, name: &str, attr: Attr, ret: Ty, params: &[Ty]) -> u32 {
         let i32t = self.int(32);
         let mut all = vec![i32t];
         all.extend_from_slice(params);
@@ -457,7 +457,7 @@ impl Module {
     }
 
     /// A new instruction at the end of `out`.
-    fn make(&mut self, out: &mut Vec<u32>, ty: Ty, op: Op) -> V {
+    pub(super) fn make(&mut self, out: &mut Vec<u32>, ty: Ty, op: Op) -> V {
         let i = self.insts.len() as u32;
         self.insts.push(Inst { ty, op });
         out.push(i);
@@ -466,7 +466,7 @@ impl Module {
 
     /// Whether instruction `i` does something beyond giving its value (a store, an atomic, a
     /// call that writes): every lane then does it for itself.
-    fn effect(&self, i: u32) -> bool {
+    pub(super) fn effect(&self, i: u32) -> bool {
         match &self.insts[i as usize].op {
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
             Op::Call(f, _) => super::opt::effect(&self.funcs[*f as usize]) == super::opt::Effect::Writes,
@@ -478,7 +478,7 @@ impl Module {
     /// reader, or its predecessor for a phi), every phi names each predecessor once, and every
     /// instruction stands in one block. The rewrite's own check: a module that fails it is
     /// not written.
-    fn well_formed(&self) -> Result<(), Why> {
+    pub(super) fn well_formed(&self) -> Result<(), Why> {
         let (rpo, preds, idom) = self.analyze();
         let mut place: Vec<Option<(usize, usize)>> = vec![None; self.insts.len()];
         for &b in &rpo {

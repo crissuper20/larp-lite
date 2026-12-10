@@ -2168,6 +2168,26 @@ pub fn host_uses_wave32() -> bool {
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
 }
 
+/// What `LARP_LOCAL16` asks for: console wave32 compute programs of whole 32-thread waves
+/// without group memory run in host waves of 16, each half of a console wave on its own
+/// ([`super::shader::Shader::local16`]). For a host whose compiler spills large programs at 32
+/// lanes (Intel Xe-LP: 128 registers a thread). `1` or `all`: every such program; `exact`:
+/// those in which the rewrite finds no approximate operation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Local16Mode {
+    All,
+    Exact,
+}
+
+pub(super) fn local16_mode() -> Option<Local16Mode> {
+    static MODE: std::sync::OnceLock<Option<Local16Mode>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_LOCAL16").ok().as_deref() {
+        Some("1" | "all") => Some(Local16Mode::All),
+        Some("exact") => Some(Local16Mode::Exact),
+        _ => None,
+    })
+}
+
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let ops: Vec<&Operand> = match &i.fields {
@@ -3535,6 +3555,42 @@ impl<'a> Lower<'a> {
         }
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
+        }
+        // `LARP_LOCAL16`: a console wave32 program in host waves of 16 (`local16_mode`); one
+        // the rewrite does not take keeps its waves of 32.
+        if let Some(mode) = local16_mode()
+            && !LANE_PAIRS.get()
+            && !self.x.native.wave64
+            && self.s.wave_size == Some(32)
+        {
+            let hash = super::by_hash::current_hash();
+            match self.s.local16(mode == Local16Mode::Exact) {
+                Ok(c) => eprintln!("larp local16: {hash:016x} in waves of 16 {c:?}"),
+                Err(why) => eprintln!("larp local16: {hash:016x} stays in waves of 32: {why}"),
+            }
+        }
+        // `LARP_MESH_COMPUTE`: a mesh program as a compute program storing its outputs, for a
+        // host without mesh shaders (`super::meshemu`); one the rewrite does not take stays a
+        // mesh program (which such a host refuses).
+        if super::meshemu::mesh_compute_enabled() && self.s.mesh.is_some() {
+            // The host's group base, for a draw it runs in parts.
+            let base_kind = RootType::Other(super::shader::USER_GROUP_BASE);
+            self.host_word(base_kind, 0, 0);
+            let base = self.user_reads.values().find(|u| u.root == base_kind).map(|u| u.index);
+            match self.s.mesh_compute(base) {
+                // Its wave operations are translated as for host mesh shaders, which run in waves
+                // of 32 on the cards larp's mesh path was made on (the title's are wave64 programs,
+                // taken there as on any 32-lane host). As a compute program it gets whatever width
+                // the host's compiler picks unless it requires one; Mesa's Intel compiler then
+                // builds it at 8, 16 and 32 lanes (other answers from the wave operations at the
+                // first two, and three compiles: 2+ GB each for the big ones, seen on an Iris Xe).
+                Ok(_) if host_uses_wave32() => self.s.wave_size = Some(32),
+                Ok(_) => {}
+                Err(why) => {
+                    let hash = super::by_hash::current_hash();
+                    eprintln!("larp mesh-compute: {hash:016x} stays a mesh program: {why}");
+                }
+            }
         }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
@@ -5470,7 +5526,10 @@ impl<'a> Lower<'a> {
         // to speak for all of them. (A branch whose block closes a loop keeps its iteration
         // test: no end there.)
         let whole = self.every.as_ref().is_some_and(|e| e[site]);
+        // (`LARP_GONE_WALK`: never end there; a host that waits at a barrier for waves that
+        // have ended, as Intel's does, would hang the threads still meeting behind it)
         let ends = self.left[k].ends
+            && std::env::var_os("LARP_GONE_WALK").is_none()
             && whole
             && !self.s.pixel
             && matches!(self.s.m.term(at), Some(Term::Br(_)));
@@ -7167,6 +7226,7 @@ impl<'a> Lower<'a> {
             _ if self.made_of.evals.contains(&(b, i)) => self.make(inst, b, i),
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
+            Fields::Sopp { .. } if name == "s_barrier" && super::by_hash::current_lowering().no_barriers => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
                 // Thread-group sync with a shared-memory fence, and a UAV
                 // fence when the program writes UAVs (the waits before an
@@ -14366,6 +14426,9 @@ impl<'a> Lower<'a> {
             LOOP_LIMIT => 1 << 12,
             named => named,
         };
+        // A program named by `LARP_TIGHT_LOOPS` ([`super::by_hash::tight_loops`]):
+        // every loop cut much sooner (its nested loops multiply the limit).
+        let limit = super::by_hash::tight_loops().map_or(limit, |tight| limit.min(tight));
         let limit = self.s.m.i32(limit);
         let over = self.s.m.cmp(c, p, next, limit);
         if super::loop_report() {

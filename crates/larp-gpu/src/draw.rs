@@ -4797,6 +4797,22 @@ impl State {
         } else {
             x
         };
+        // A host without mesh shaders: the mesh program runs as a dispatch, and our vertex
+        // shader draws what it stored (`crate::meshemu`).
+        if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && let Some(emu) = p.mesh_emu.as_deref()
+        {
+            let ran = self.mesh_by_compute(list, emu, x);
+            self.queried(list, ran);
+            if ran {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            } else {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                dropped(self.pipeline);
+            }
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true)
@@ -4831,6 +4847,144 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// [`State::dispatch_mesh`] on a host without mesh shaders (`crate::meshemu`): the mesh
+    /// program over the draw's `x` groups as a dispatch, in parts whose records fit the scratch
+    /// buffer, each followed by the draw of its records' primitive slots, three vertices each,
+    /// an instance a group. False if nothing was drawn.
+    fn mesh_by_compute(&mut self, list: &HostList, emu: &crate::pipeline::host::MeshEmu, x: u32) -> bool {
+        if crate::pipeline::is_skipped(self.pipeline as This) {
+            return false;
+        }
+        let Some(scratch) = crate::meshemu::scratch() else {
+            return false;
+        };
+        let per_part = crate::meshemu::groups_per_part(emu.layout.group_bytes);
+        let base = group_base(&emu.cs);
+        if x > per_part && base.is_none() {
+            once!("mesh draws: a draw larger than the scratch buffer from a program that takes no group base, cut");
+        }
+        let (mut first, mut ran) = (0, false);
+        while first < x {
+            let n = (x - first).min(per_part);
+            // The mesh stage's arguments, which the title set at the graphics bind point, bound
+            // at the compute one for the compute program.
+            std::mem::swap(&mut self.compute, &mut self.graphics);
+            self.table_slots.swap(0, 1);
+            let bound = self.bind(list, &emu.cs, true);
+            self.table_slots.swap(0, 1);
+            std::mem::swap(&mut self.compute, &mut self.graphics);
+            if !bound {
+                return ran;
+            }
+            let l = &list.list;
+            // (the last part's vertex reads are done)
+            crate::meshemu::barrier(l, scratch);
+            // SAFETY: an open list with everything set; the parameter and dword are the
+            // compute pipeline's.
+            unsafe {
+                if let Some((param, dword)) = base {
+                    l.SetComputeRoot32BitConstant(param, first, dword);
+                }
+                l.Dispatch(n, 1, 1);
+                if let Some((param, dword)) = base {
+                    l.SetComputeRoot32BitConstant(param, 0, dword);
+                }
+            }
+            if let Some((param, _)) = base {
+                self.sent.forget(true, param);
+            }
+            // (its stores are seen)
+            crate::meshemu::barrier(l, scratch);
+            if !self.prepare_for(list, false, true) {
+                return ran;
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            list.note_program(|| self.program_text("mesh"));
+            // SAFETY: an open list with everything set.
+            unsafe {
+                l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                l.DrawInstanced(emu.layout.max_primitives * 3, n, 0, 0);
+            }
+            if self.topology_set {
+                self.set_topology(list, self.topology);
+            }
+            ran = true;
+            if base.is_none() {
+                break;
+            }
+            first += n;
+        }
+        ran
+    }
+
+    /// [`State::execute_indirect`] of mesh records on a host without mesh shaders
+    /// (`crate::meshemu`): for each of the `max` records of `stride` bytes at `at` in `args`
+    /// (as many as `count` says, if given), the mesh program as a dispatch of the record's
+    /// groups, then the draw of their records, its arguments made from the record
+    /// (`crate::meshemu::draw_args`). One record a time: each starts from record 0 of the
+    /// scratch buffer. False if nothing was drawn.
+    fn mesh_by_compute_indirect(
+        &mut self,
+        list: &HostList,
+        emu: &crate::pipeline::host::MeshEmu,
+        (args, at): (&ID3D12Resource, u64),
+        stride: u32,
+        max: u32,
+        count: Option<(&ID3D12Resource, u64)>,
+    ) -> bool {
+        // shortcut: a count over several records would need a count for each; none seen yet.
+        if max > 1 && count.is_some() {
+            once!("mesh draws: an indirect execution of several records with a count, on a host without mesh shaders, dropped");
+            return false;
+        }
+        if max > 16 {
+            once!(max, "mesh draws: an indirect execution of many records, run one record a time");
+        }
+        let Some(scratch) = crate::meshemu::scratch() else {
+            return false;
+        };
+        let (Some(dispatch), Some(draw)) = (host_signature(2, stride), host_signature(0, 16)) else {
+            return false;
+        };
+        let (count_buffer, count_at) = (count.map(|c| c.0), count.map_or(0, |c| c.1));
+        let mut ran = false;
+        for r in 0..max {
+            let record = at + u64::from(r) * u64::from(stride);
+            // The mesh stage's arguments, bound at the compute bind point (as `mesh_by_compute`).
+            std::mem::swap(&mut self.compute, &mut self.graphics);
+            self.table_slots.swap(0, 1);
+            let bound = self.bind(list, &emu.cs, true);
+            self.table_slots.swap(0, 1);
+            std::mem::swap(&mut self.compute, &mut self.graphics);
+            if !bound {
+                return ran;
+            }
+            let l = &list.list;
+            crate::meshemu::barrier(l, scratch);
+            // SAFETY: an open list with everything set; the list holds the title's record.
+            unsafe { l.ExecuteIndirect(&dispatch, 1, args, record, count_buffer, count_at) };
+            crate::meshemu::barrier(l, scratch);
+            let Some((ring, slot)) = crate::meshemu::draw_args(list, emu.layout.max_primitives, (args, record)) else {
+                return ran;
+            };
+            if !self.prepare_for(list, false, true) {
+                return ran;
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            list.note_program(|| self.program_text("mesh indirect"));
+            // SAFETY: an open list with everything set; the ring lives as long as the process.
+            unsafe {
+                l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                l.ExecuteIndirect(&draw, 1, ring, slot, count_buffer, count_at);
+            }
+            if self.topology_set {
+                self.set_topology(list, self.topology);
+            }
+            ran = true;
+        }
+        ran
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
@@ -6659,6 +6813,20 @@ impl State {
             // scratch buffer, or in the host copy itself.
             (bounded, at)
         };
+        // A host without mesh shaders (`crate::meshemu`): each record's dispatch, then the
+        // draw of what it stored.
+        if kind == MESH
+            && let Some(emu) = p.mesh_emu.as_deref()
+        {
+            let count = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+            let ran = self.mesh_by_compute_indirect(list, emu, (&bounded, at), stride, max, count);
+            if ran {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            } else {
+                why("mesh by compute: not run");
+            }
+            return ran;
+        }
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),

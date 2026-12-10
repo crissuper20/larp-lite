@@ -519,7 +519,14 @@ impl HostHeap {
         };
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
-        let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        // (the third: the mesh draws' scratch buffer, `crate::meshemu`)
+        let fixed = if larp_shader::emit::mesh_compute_enabled() {
+            3
+        } else if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() {
+            2
+        } else {
+            1
+        };
         let h = HostHeap {
             heap,
             cpu,
@@ -578,6 +585,7 @@ impl HostHeap {
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
             #[cfg(feature = "diagnostics")]
             crate::loopreport::show(&h, dynamic_base);
+            crate::meshemu::show(&h, dynamic_base);
         }
         Some(h)
     }
@@ -2920,6 +2928,25 @@ fn buffer_uav(
             "unordered buffer view: the host would refuse it, left null"
         );
         return None;
+    }
+    // A typed view (not raw, not structured): the host must store its
+    // format, as for textures (`stores`); a typed store in a format the
+    // card cannot write is undefined, and Intel's hung on such views.
+    if !raw && stride == 0 {
+        static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        let f = desc.Format.0 as u32;
+        let ok = typed_store(f);
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&f) {
+            seen.push(f);
+            tracing::info!(format = f, host_stores_it = ok, "typed unordered buffer view: a format seen");
+        }
+        drop(seen);
+        if !ok {
+            REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            null_buffer(w::REFUSED);
+            return None;
+        }
     }
     let host = host()?;
     // SAFETY: a live buffer and a slot of our heap.

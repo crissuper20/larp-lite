@@ -305,7 +305,19 @@ fn make() -> windows::core::Result<Clamp> {
 }
 
 fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
-    make_from(device, SOURCE)
+    // `LARP_INDIRECT_BUDGET` (threads a list's indirect executions may run,
+    // default 2^27) and `LARP_INDIRECT_GROUPS` (groups a dispatch may run,
+    // default 2^20): lower on a small GPU, where garbage arguments at the
+    // default bounds run past the host's preemption timeout.
+    let mut source = SOURCE.to_string();
+    for (name, default) in [("LARP_INDIRECT_BUDGET", "BUDGET = 1u << 27;"), ("LARP_INDIRECT_GROUPS", "GROUPS = 1u << 20;")] {
+        if let Some(v) = std::env::var(name).ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|&v| v > 0) {
+            let key = &default[..default.find('=').unwrap_or(0)];
+            source = source.replacen(default, &format!("{key}= {v}u;"), 1);
+            tracing::info!(value = v, "{name}: indirect executions bounded lower");
+        }
+    }
+    make_from(device, &source)
 }
 
 /// The clamp compiled from `source`.
